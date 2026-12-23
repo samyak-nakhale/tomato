@@ -4,6 +4,7 @@ import com.tomato.auth.dto.LoginRequest;
 import com.tomato.auth.dto.LoginResponse;
 import com.tomato.auth.dto.RegisterRequest;
 import com.tomato.auth.dto.UserResponse;
+import com.tomato.auth.entity.Role;
 import com.tomato.auth.entity.User;
 import com.tomato.auth.service.AuthService;
 import jakarta.validation.Valid;
@@ -23,7 +24,13 @@ public class AuthController {
     @PostMapping("/register")
     @ResponseStatus(HttpStatus.CREATED)
     public UserResponse registerUser(@Valid @RequestBody RegisterRequest request){
-        return authService.registerUser(request);
+        return authService.registerUser(request, Role.CUSTOMER);
+    }
+
+    @PostMapping("/register/restaurant")
+    @ResponseStatus(HttpStatus.CREATED)
+    public UserResponse registerRestaurantUser(@Valid @RequestBody RegisterRequest request){
+        return authService.registerUser(request, Role.RESTAURANT);
     }
 
     @PostMapping("/login")

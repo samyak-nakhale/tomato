@@ -23,7 +23,7 @@ public class AuthService {
         this.jwtService = jwtService;
     }
 
-    public UserResponse registerUser(RegisterRequest request){
+    public UserResponse registerUser(RegisterRequest request, Role role){
         if(userRepository.existsByEmail(request.getEmail())){
             throw new RuntimeException("Email already registered");
         }
@@ -32,7 +32,7 @@ public class AuthService {
         user.setUsername(request.getUsername());
         user.setEmail(request.getEmail());
         user.setPassword(passwordEncoder.encode(request.getPassword()));
-        user.setRole(Role.CUSTOMER);
+        user.setRole(role);
 
         user = userRepository.save(user);
 
