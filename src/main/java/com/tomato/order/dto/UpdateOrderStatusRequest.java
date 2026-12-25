@@ -1,0 +1,21 @@
+package com.tomato.order.dto;
+
+import com.tomato.order.entity.OrderStatus;
+import jakarta.validation.constraints.NotNull;
+
+public class UpdateOrderStatusRequest {
+    @NotNull
+    private OrderStatus status;
+
+    public UpdateOrderStatusRequest(){
+
+    }
+
+    public OrderStatus getStatus() {
+        return status;
+    }
+
+    public void setStatus(OrderStatus status) {
+        this.status = status;
+    }
+}

@@ -1,82 +1,121 @@
 package com.tomato.order.service;
 
+import com.tomato.auth.entity.Role;
 import com.tomato.auth.entity.User;
-import com.tomato.auth.repository.UserRepository;
+import com.tomato.exceptions.AccessDeniedException;
 import com.tomato.order.dto.CreateOrderRequest;
-import com.tomato.order.dto.OrderItemRequest;
 import com.tomato.order.dto.OrderItemResponse;
 import com.tomato.order.dto.OrderResponse;
+import com.tomato.order.dto.UpdateOrderStatusRequest;
+import com.tomato.order.entity.IdempotencyRecord;
 import com.tomato.order.entity.Order;
-import com.tomato.order.entity.OrderItem;
 import com.tomato.order.entity.OrderStatus;
-import com.tomato.order.repository.OrderItemRepository;
+import com.tomato.order.repository.IdempotencyRecordRepository;
 import com.tomato.order.repository.OrderRepository;
-import com.tomato.restaurant.entity.MenuItem;
-import com.tomato.restaurant.entity.Restaurant;
-import com.tomato.restaurant.repository.MenuItemRepository;
-import com.tomato.restaurant.repository.RestaurantRepository;
-import jakarta.transaction.Transactional;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 
-import java.math.BigDecimal;
 import java.util.List;
-import java.util.Objects;
 
 @Service
 public class OrderService {
+    private final OrderCreationService orderCreationService;
+    private final IdempotencyRecordRepository idempotencyRecordRepository;
+    private final IdempotencyLookupService idempotencyLookupService;
     private final OrderRepository orderRepository;
-    private final UserRepository userRepository;
-    private final RestaurantRepository restaurantRepository;
-    private final MenuItemRepository menuItemRepository;
-    private final OrderItemRepository orderItemRepository;
+    private final RequestHashService requestHashService;
 
-    public OrderService(OrderRepository orderRepository, UserRepository userRepository, RestaurantRepository restaurantRepository, MenuItemRepository menuItemRepository, OrderItemRepository orderItemRepository){
+    public OrderService(
+            OrderCreationService orderCreationService,
+            IdempotencyRecordRepository idempotencyRecordRepository,
+            IdempotencyLookupService idempotencyLookupService,
+            OrderRepository orderRepository,
+            RequestHashService requestHashService
+    ){
+        this.orderCreationService = orderCreationService;
+        this.idempotencyRecordRepository = idempotencyRecordRepository;
+        this.idempotencyLookupService = idempotencyLookupService;
         this.orderRepository = orderRepository;
-        this.userRepository = userRepository;
-        this.restaurantRepository = restaurantRepository;
-        this.menuItemRepository = menuItemRepository;
-        this.orderItemRepository = orderItemRepository;
+        this.requestHashService = requestHashService;
     }
 
     @Transactional
-    public OrderResponse createOrder(CreateOrderRequest request, User user){
+    public OrderResponse createOrder(CreateOrderRequest request, User user, String idempotencyKey){
+        String requestHash = requestHashService.generateHash(request);
 
-        Restaurant restaurant = restaurantRepository.findById(request.getRestaurantId()).orElse(null);
-        if(restaurant == null) throw new RuntimeException("Restaurant doesn't exist");
-
-        Order order = new Order();
-        order.setUser(user);
-        order.setRestaurant(restaurant);
-        order.setRider(null);
-        order.setStatus(OrderStatus.PLACED);
-
-        BigDecimal totalAmount = BigDecimal.ZERO;
-        for(OrderItemRequest orderItemRequest: request.getItems()){
-            MenuItem menuItem = menuItemRepository.findById(orderItemRequest.getMenuItemId()).orElseThrow(()-> new RuntimeException("Menu item_id doesn't exist"));
-
-            if(!Objects.equals(menuItem.getRestaurant().getId(), request.getRestaurantId())){
-                throw new RuntimeException("Menu Item doesn't belong to this restaurant");
+        IdempotencyRecord existingRecord = idempotencyRecordRepository.findByUserIdAndIdempotencyKey(user.getId(), idempotencyKey);
+        if(existingRecord != null){
+            if(!existingRecord.getRequestHash().equals(requestHash)){
+                throw new ResponseStatusException(
+                        HttpStatus.CONFLICT,
+                        "Idempotency key used with different request"
+                );
             }
-
-            if(!menuItem.isAvailable()) throw new RuntimeException("Menu Item isn't available");
-
-            OrderItem orderItem = new OrderItem();
-            orderItem.setItemName(menuItem.getName());
-            orderItem.setQuantity(orderItemRequest.getQuantity());
-            orderItem.setUnitPrice(menuItem.getPrice());
-            orderItem.setSubtotal(orderItem.getUnitPrice().multiply(BigDecimal.valueOf(orderItemRequest.getQuantity())));
-            orderItem.setMenuItem(menuItem);
-            orderItem.setOrder(order);
-
-            totalAmount = totalAmount.add(menuItem.getPrice().multiply(BigDecimal.valueOf(orderItem.getQuantity())));
-
-            order.getItems().add(orderItem);
-
-
+            return mapToOrderResponse(existingRecord.getOrder());
         }
-        order.setTotalAmount(totalAmount);
-        orderRepository.save(order);
 
+        try{
+            return orderCreationService.createOrder(request, user, idempotencyKey, requestHash);
+        } catch (DataIntegrityViolationException ex){
+            IdempotencyRecord record = idempotencyLookupService.findRecord(user.getId(), idempotencyKey);
+            if(record != null){
+                if(!record.getRequestHash().equals(requestHash)){
+                    throw new ResponseStatusException(
+                            HttpStatus.CONFLICT,
+                            "Idempotency key used with different request"
+                    );
+                }
+                return mapToOrderResponse(record.getOrder());
+            }
+            throw ex;
+        }
+
+    }
+
+    @Transactional
+    public OrderResponse updateOrderStatus(long orderId, UpdateOrderStatusRequest request, User user){
+        Order order = orderRepository.findById(orderId).orElse(null);
+        if(order == null) throw new RuntimeException("Order not found");
+
+        OrderStatus currentStatus = order.getStatus();
+        OrderStatus newStatus = request.getStatus();
+
+        if(newStatus == OrderStatus.CANCELLED){
+            validateCancellation(order, user);
+        }
+        else {
+            validateStatusTransition(currentStatus, newStatus);
+            if (currentStatus == OrderStatus.PLACED || currentStatus == OrderStatus.ACCEPTED) {
+                // Only the restaurant owner can update these statuses.
+                if (user.getRole() != Role.RESTAURANT) {
+                    throw new AccessDeniedException("Only restaurants can update this order");
+                }
+
+                if (!order.getRestaurant().getUser().getId().equals(user.getId())) {
+                    throw new AccessDeniedException("You do not own this restaurant");
+                }
+            } else if (currentStatus == OrderStatus.READY || currentStatus == OrderStatus.PICKED_UP) {
+                if (user.getRole() != Role.RIDER) {
+                    throw new AccessDeniedException("Only riders can update this order");
+                }
+                if (order.getRider() == null || !order.getRider().getUser().getId().equals(user.getId())) {
+                    throw new AccessDeniedException("You are not assigned to this order");
+                }
+            } else {
+                throw new ResponseStatusException(
+                        HttpStatus.CONFLICT,
+                        "This order cannot be updated from its current status"
+                );
+            }
+        }
+        order.setStatus(newStatus);
+        return mapToOrderResponse(order);
+    }
+
+    private OrderResponse mapToOrderResponse(Order order){
         List<OrderItemResponse> orderItemResponseList = order.getItems().stream().map(orderItem -> {
             return new OrderItemResponse(orderItem.getItemName(), orderItem.getUnitPrice(), orderItem.getQuantity(), orderItem.getSubtotal());
         }).toList();
@@ -84,5 +123,38 @@ public class OrderService {
         return new OrderResponse(
                 order.getStatus(), order.getTotalAmount(), order.getCreatedAt(), orderItemResponseList
         );
+    }
+
+    private void validateStatusTransition(OrderStatus currentStatus, OrderStatus newStatus){
+        boolean validTransition = switch (currentStatus){
+            case PLACED -> newStatus == OrderStatus.ACCEPTED;
+            case ACCEPTED -> newStatus == OrderStatus.READY;
+            case READY -> newStatus == OrderStatus.PICKED_UP;
+            case PICKED_UP -> newStatus == OrderStatus.DELIVERED;
+            default -> false;
+        };
+
+        if(!validTransition && newStatus != OrderStatus.CANCELLED){
+            throw new ResponseStatusException(
+                    HttpStatus.CONFLICT,
+                    "Invalid order transition from: " + currentStatus + " -> " + newStatus
+            );
+        }
+    }
+
+    private void validateCancellation(Order order, User user){
+        if(order.getStatus() != OrderStatus.ACCEPTED && order.getStatus() != OrderStatus.PLACED){
+            throw new ResponseStatusException(
+                    HttpStatus.CONFLICT,
+                    "Order cannot be cancelled at this stage"
+            );
+        }
+
+        boolean isCustomer = order.getUser().getId().equals(user.getId());
+        boolean isRestaurant = order.getRestaurant().getUser().getId().equals(user.getId());
+
+        if(!isCustomer && !isRestaurant){
+            throw new AccessDeniedException("You are not authorized to cancel this order");
+        }
     }
 }
